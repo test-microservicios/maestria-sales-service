@@ -1,0 +1,53 @@
+# maestria-sales-service — standalone polyrepo compose.
+#
+# Wiring contract:
+# - PROTO_PATH points at /app/protos/ where the Dockerfile copies the
+#   in-repo contracts/ directory. Runtime reads sales.proto from there.
+# - DATABASE_URL points at the `maestria_sales` database on the
+#   postgres host from maestria-infra. The DSN has no per-service schema
+#   suffix — this service OWNS its database (per-service DB topology,
+#   not per-service schema inside a shared DB).
+# - RABBITMQ_URL points at the RabbitMQ host from maestria-infra. The
+#   service PUBLISHES `course.purchased` events onto the `sales_queue`
+#   queue that the enrollment-service consumes from.
+# - The service joins the external `maestria_network` created by
+#   maestria-infra. Bring infra up first:
+#       docker network create maestria_network
+#       docker compose -f <maestria-infra>/docker-compose.yml up -d
+# - Schema management is the service's responsibility. CI runs
+#   `npx prisma db push`; locally you can do the same against the infra
+#   postgres before starting the service.
+
+services:
+  sales-service:
+    build:
+      context: .
+      dockerfile: ./Dockerfile
+    image: maestria-sales-service:latest
+    container_name: maestria-sales-service
+    restart: unless-stopped
+    environment:
+      PROTO_PATH: /app/protos
+      DATABASE_URL: postgresql://udemy_admin:udemy_password@postgres:5432/maestria_sales
+      RABBITMQ_URL: amqp://guest:guest@rabbitmq:5672
+    # NOTE: in the polyrepo topology, the `postgres` and `rabbitmq` services
+    # live in the maestria-infra repo's compose, not here. The boot order is:
+    #   1. docker network create maestria_network
+    #   2. docker compose -f <maestria-infra>/docker-compose.yml up -d
+    #   3. npx prisma db push (against the infra postgres)
+    #   4. docker compose -f <maestria-sales-service>/docker-compose.yml up
+    # Cross-repo service references are NOT modelled with `depends_on`
+    # here on purpose — they would tie this compose to the infra repo's
+    # service names, which is a layering violation. The healthcheck
+    # below gives the gRPC port a chance to come up.
+    healthcheck:
+      test: ["CMD", "node", "-e", "const n=require('net');const s=n.createConnection(50055,'127.0.0.1');s.on('connect',()=>{s.end();process.exit(0)});s.on('error',()=>process.exit(1));setTimeout(()=>process.exit(1),3000);"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - maestria_network
+
+networks:
+  maestria_network:
+    external: true

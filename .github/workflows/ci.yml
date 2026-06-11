@@ -1,0 +1,77 @@
+name: ci
+
+# `on:` is quoted below to avoid the YAML 1.1 `on: true` boolean trap
+# (some parsers, including PyYAML with default Loader, turn bare `on`
+# into the boolean `true` instead of treating it as a key).
+"on":
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    # sales-service owns the `maestria_sales` database. CI provisions
+    # an ephemeral postgres:15 to push the Prisma schema, run the unit
+    # suite, and validate the image.
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_USER: udemy_admin
+          POSTGRES_PASSWORD: udemy_password
+          POSTGRES_DB: maestria_sales
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U udemy_admin -d maestria_sales"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      # Schema push — service owns its schema lifecycle (no central db-init
+      # service in the polyrepo). Runs BEFORE unit tests so a Prisma drift is
+      # caught before any code-level assertion.
+      - name: Prisma generate
+        run: npx prisma generate
+
+      - name: Prisma db push
+        env:
+          DATABASE_URL: postgresql://udemy_admin:udemy_password@localhost:5432/maestria_sales
+        run: npx prisma db push --skip-generate
+
+      - name: Test
+        env:
+          DATABASE_URL: postgresql://udemy_admin:udemy_password@localhost:5432/maestria_sales
+        run: npm test
+
+      - name: Build (standalone NestJS image)
+        run: docker build -t maestria-sales-service:ci .
+
+      - name: Verify container boots
+        # With `--network host` the container shares the runner's network
+        # namespace, so the GHA `postgres` service is reachable on
+        # `localhost:5432` (NOT on the service alias `postgres` — that
+        # alias only resolves on the service network, which we are not on).
+        env:
+          DATABASE_URL: postgresql://udemy_admin:udemy_password@localhost:5432/maestria_sales
+          RABBITMQ_URL: amqp://guest:guest@localhost:5672
+        run: |
+          docker run --rm -d --name ci-sales-service --network host -e DATABASE_URL=${DATABASE_URL} -e RABBITMQ_URL=${RABBITMQ_URL} maestria-sales-service:ci
+          sleep 5
+          docker exec ci-sales-service node -e "const n=require('net');const s=n.createConnection(50055,'127.0.0.1');s.on('connect',()=>{s.end();process.exit(0)});s.on('error',()=>process.exit(1));setTimeout(()=>process.exit(1),3000);"
+          docker rm -f ci-sales-service
